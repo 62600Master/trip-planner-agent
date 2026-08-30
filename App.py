@@ -107,7 +107,7 @@ st.markdown(
     """
     <div class="hero">
         <h1>🧭 AI Trip Planner</h1>
-        <p>Tell it where you want to go — the agent handles flights, weather, and hotels for you.</p>
+        <p>Flights, weather, hotels, travel time by any mode, and local tips — all in one plan.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -130,14 +130,38 @@ app = build_planning_graph()
 # ---------------------------------------------------------------------------
 if st.session_state.stage == "input":
     example = "Plan a 4 day trip to Jaipur under 15000 rupees"
+    origin = st.text_input("Where are you traveling from?", placeholder="e.g. Indore")
     user_query = st.text_input("Where would you like to go?", placeholder=example)
+    travel_modes = st.multiselect(
+        "How are you open to traveling?",
+        options=["Flight", "Train", "Bus", "Car"],
+        default=["Flight"],
+    )
+
+    with st.expander("Have a travel date in mind? (optional)"):
+        st.caption(
+            "This only affects the ticket availability check below — it's a "
+            "simulated status, not a real booking lookup, since there's no "
+            "free real-time booking API for trains/buses/flights."
+        )
+        use_date = st.checkbox("Yes, I know my travel date")
+        travel_date = st.date_input("Travel date") if use_date else None
 
     if st.button("✨ Plan my trip", use_container_width=True):
         if not user_query.strip():
             st.warning("Type a trip request first — or try the example above.")
+        elif not origin.strip():
+            st.warning("Enter your starting location so travel time can be calculated.")
+        elif not travel_modes:
+            st.warning("Pick at least one way you're open to traveling.")
         else:
-            with st.spinner("Checking flights, weather, and hotels..."):
-                result_state = app.invoke({"user_request": user_query})
+            with st.spinner("Checking flights, weather, hotels, and travel options..."):
+                result_state = app.invoke({
+                    "user_request": user_query,
+                    "origin": origin,
+                    "travel_modes": travel_modes,
+                    "travel_date": travel_date.isoformat() if travel_date else None,
+                })
             st.session_state.trip_state = result_state
             st.session_state.stage = "review"
             st.rerun()
@@ -180,6 +204,36 @@ else:
             unsafe_allow_html=True,
         )
 
+    # ---- Travel time + availability, one card per mode the user selected ----
+    travel_info = state.get("travel_info", {})
+    if travel_info:
+        st.markdown(f"#### 🧭 {state.get('origin', '')} → {state['destination']}")
+        mode_cols = st.columns(len(travel_info))
+        for col, (mode, info) in zip(mode_cols, travel_info.items()):
+            icon = {"Flight": "✈️", "Train": "🚆", "Bus": "🚌", "Car": "🚗"}.get(mode, "🧭")
+            with col:
+                st.markdown(
+                    f"""<div class="info-card"><h4>{icon} {mode}</h4>
+                    {info['duration']}<br><span style="color:#9ca3af;font-size:0.85rem">
+                    {info['availability']}</span></div>""",
+                    unsafe_allow_html=True,
+                )
+        st.caption(
+            "Travel times are estimated from straight-line distance, not real "
+            "routing — treat them as a rough comparison between modes. "
+            "Availability is simulated, not a live booking check."
+        )
+
+    # ---- Best season + local specialty + food ----
+    if state.get("best_season"):
+        st.markdown("#### 🌦️ Good to know before you go")
+        st.markdown(
+            f"""<div class="info-card"><h4>🗓️ Best time to visit</h4>{state['best_season']}</div>
+            <div class="info-card"><h4>🏛️ Local specialty</h4>{state['local_specialty']}</div>
+            <div class="info-card"><h4>🍽️ Local food to try</h4>{state['local_food']}</div>""",
+            unsafe_allow_html=True,
+        )
+
     st.markdown("#### 🗺️ Itinerary")
     st.markdown(f"<div class='itinerary-box'>", unsafe_allow_html=True)
     st.markdown(state["itinerary"])
@@ -208,9 +262,20 @@ else:
                     # mention the new city, but the header/cards above it
                     # would keep showing the OLD city's flights/weather/hotels
                     # — that mismatch was exactly the bug being fixed here.
+                    #
+                    # origin/travel_modes/travel_date are passed again
+                    # explicitly here because they're STRUCTURED inputs the
+                    # user picked directly (not text planner_node parses) —
+                    # without re-passing them, a revision would silently lose
+                    # the origin and travel mode selections.
                     combined_request = f"{state['user_request']}. Update: {feedback}"
-                    with st.spinner("Re-checking flights, weather, and hotels..."):
-                        updated_state = app.invoke({"user_request": combined_request})
+                    with st.spinner("Re-checking flights, weather, hotels, and travel options..."):
+                        updated_state = app.invoke({
+                            "user_request": combined_request,
+                            "origin": state.get("origin", ""),
+                            "travel_modes": state.get("travel_modes", ["Flight"]),
+                            "travel_date": state.get("travel_date"),
+                        })
                     st.session_state.trip_state = updated_state
                     st.rerun()
 
