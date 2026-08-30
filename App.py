@@ -8,10 +8,11 @@ exists in graph.py / nodes.py:
     - build_planning_graph() runs planner -> [flights, weather, hotels]
       -> itinerary, exactly like main.py, just without the terminal-based
       review loop.
-    - itinerary_node() is called directly again when the user clicks
-      "Request changes" with their feedback, exactly like human_review_node
-      would trigger in the CLI version — the human-in-the-loop CONCEPT is
-      identical, only the input mechanism changed (button vs terminal text).
+    - "Request changes" re-invokes the SAME full graph with the original
+      request plus the user's feedback appended, so planner_node re-parses
+      destination/dates/budget from scratch and every tool node re-fetches
+      data for whatever comes out of that — not just a re-written itinerary
+      text while the destination/flights/weather/hotels stay stale.
 
 Streamlit re-runs this entire script top-to-bottom on every interaction
 (every button click, every text entry). st.session_state is what survives
@@ -19,9 +20,21 @@ between those re-runs — it plays the same role "state" plays inside
 LangGraph, just at the UI layer instead of the graph layer.
 """
 
+import os
 import streamlit as st
+
+# IMPORTANT: this must run BEFORE "from graph import ..." below.
+# nodes.py reads GEMINI_API_KEY / tools.py reads GOOGLE_PLACES_API_KEY at
+# import time (os.environ.get(...) at module level). Locally, you set these
+# with `export` / `$env:`. On Streamlit Community Cloud there is no terminal
+# — instead you paste keys into the app's "Secrets" settings panel as TOML,
+# and st.secrets reads them. This loop copies st.secrets into os.environ so
+# the exact same nodes.py/tools.py code works in both places unchanged.
+for _key in ("GEMINI_API_KEY", "GOOGLE_PLACES_API_KEY"):
+    if _key in st.secrets:
+        os.environ[_key] = st.secrets[_key]
+
 from graph import build_planning_graph
-from nodes import itinerary_node
 
 st.set_page_config(
     page_title="AI Trip Planner",
@@ -184,14 +197,21 @@ else:
         with revise_col:
             with st.popover("✏️ Request changes", use_container_width=True):
                 feedback = st.text_area("What should change?", key="feedback_box")
-                if st.button("Regenerate itinerary"):
-                    # This mirrors human_review_node's "revise" path from the
-                    # CLI version — same itinerary_node function, just called
-                    # directly here instead of via a graph loop-back edge.
-                    state["feedback"] = feedback
-                    updated = itinerary_node(state)
-                    state["itinerary"] = updated["itinerary"]
-                    st.session_state.trip_state = state
+                if st.button("Regenerate plan"):
+                    # IMPORTANT: this re-runs the WHOLE graph from planner
+                    # onward — not just itinerary_node. Feedback might change
+                    # the destination, budget, or dates (e.g. "change to
+                    # Ujjain instead"), and only planner_node re-parses those
+                    # fields, only flights_node/weather_node/hotels_node
+                    # re-fetch data for whatever city comes out of that. If we
+                    # only re-ran itinerary_node, the LLM-written TEXT would
+                    # mention the new city, but the header/cards above it
+                    # would keep showing the OLD city's flights/weather/hotels
+                    # — that mismatch was exactly the bug being fixed here.
+                    combined_request = f"{state['user_request']}. Update: {feedback}"
+                    with st.spinner("Re-checking flights, weather, and hotels..."):
+                        updated_state = app.invoke({"user_request": combined_request})
+                    st.session_state.trip_state = updated_state
                     st.rerun()
 
     else:  # stage == "done"
