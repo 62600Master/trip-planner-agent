@@ -24,9 +24,10 @@ https://ai.google.dev/gemini-api/docs/pricing
 import os
 import json
 import re
+import time
 import datetime
 from state import TripState
-from tools import search_flights, check_weather, search_hotels
+from tools import search_flights, check_weather, search_hotels, estimate_travel_times
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 GEMINI_MODEL = "gemini-3.6-flash"  # <- verify this is still free-tier before use
@@ -42,12 +43,29 @@ def call_llm(prompt: str) -> str:
     Single choke point for every LLM call in the app.
     Centralizing this makes it trivial to swap models later (Gemini -> Claude
     -> local Ollama) without touching any node logic.
+
+    Retries on transient upstream failures (503 UNAVAILABLE from Gemini being
+    overloaded, 429 rate limits, network hiccups) with a short backoff. If it
+    still fails after retries, falls back to the offline mock response rather
+    than crashing the whole app — every caller already handles the mock
+    response gracefully via .get(...) defaults when JSON parsing fails on it.
     """
     if USE_REAL_LLM:
-        response = gemini_client.models.generate_content(
-            model=GEMINI_MODEL, contents=prompt
-        )
-        return response.text
+        last_error = None
+        for attempt in range(3):
+            try:
+                response = gemini_client.models.generate_content(
+                    model=GEMINI_MODEL, contents=prompt
+                )
+                return response.text
+            except Exception as e:
+                last_error = e
+                if attempt < 2:
+                    time.sleep(2 ** attempt)  # 1s, then 2s before retrying
+        # All retries failed — degrade gracefully instead of raising.
+        # Printed so it's visible in Streamlit Cloud's "Manage app" logs.
+        print(f"[call_llm] Gemini unavailable after 3 attempts: {last_error}")
+        return "[MOCK LLM RESPONSE — Gemini was temporarily unavailable]"
     # ---- Offline fallback so beginners can run this with zero API keys ----
     return "[MOCK LLM RESPONSE — set GEMINI_API_KEY to use a real model]"
 
@@ -125,9 +143,8 @@ def _fallback_parse(text: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# NODE 2, 3, 4: tool nodes — thin wrappers around tools.py functions
-# These run in PARALLEL in the graph (see graph.py) because none of them
-# depend on each other's output.
+# TOOL/LLM NODES — thin wrappers, run in PARALLEL in the graph (see graph.py)
+# because none of them depend on each other's output, only on planner's.
 # ---------------------------------------------------------------------------
 def flights_node(state: TripState) -> TripState:
     # Returns ONLY {"flights": ...} — since weather_node and hotels_node run
@@ -145,6 +162,55 @@ def weather_node(state: TripState) -> TripState:
 
 def hotels_node(state: TripState) -> TripState:
     return {"hotels": search_hotels(state["destination"], state["budget"])}
+
+
+def travel_time_node(state: TripState) -> TripState:
+    """
+    Reads origin (set directly from user input, not LLM-parsed) and
+    destination (set by planner_node). Returns per-mode duration + a mocked
+    availability status — see estimate_travel_times() in tools.py for the
+    real-distance-but-estimated-duration approach and why availability is
+    simulated rather than a real booking check.
+    """
+    modes = state.get("travel_modes") or ["Flight"]
+    return {
+        "travel_info": estimate_travel_times(
+            state.get("origin", ""),
+            state["destination"],
+            modes,
+            state.get("travel_date"),
+        )
+    }
+
+
+def local_info_node(state: TripState) -> TripState:
+    """
+    An LLM node, not a tool node — "best time of year to visit" and "famous
+    local food" are general knowledge questions, not live data, so a real API
+    call would be overkill. Same JSON-prompt pattern as planner_node.
+    """
+    prompt = f"""Answer briefly about {state['destination']}, India. Respond
+as strict JSON only, no extra text or markdown:
+{{"best_season": "one sentence on the best time of year to visit, mention monsoon timing if relevant",
+"local_specialty": "one short sentence on a famous craft, culture, or landmark",
+"local_food": "one short sentence naming 2-3 famous local dishes"}}"""
+
+    if USE_REAL_LLM:
+        raw = call_llm(prompt)
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        parsed = json.loads(match.group()) if match else {}
+    else:
+        parsed = {
+            "best_season": "October to March generally offers the most pleasant weather in most of India.",
+            "local_specialty": f"{state['destination']} has its own notable local culture and landmarks.",
+            "local_food": "Try the regional thali and popular local street food.",
+        }
+
+    return {
+        "best_season": parsed.get("best_season", "n/a"),
+        "local_specialty": parsed.get("local_specialty", "n/a"),
+        "local_food": parsed.get("local_food", "n/a"),
+    }
 
 
 # ---------------------------------------------------------------------------
